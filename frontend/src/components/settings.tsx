@@ -459,6 +459,16 @@ export function Settings({ token, onMenuClick, notifications, setNotifications, 
             return;
         }
 
+        // O nome é único: avisa antes de enviar (o backend também valida e responde 409)
+        const duplicate = (campaignsData || []).find(c =>
+            c.id !== campEditingId && c.name.trim().toLowerCase() === trimmedName.toLowerCase()
+        );
+        if (duplicate) {
+            setCampError(`A campanha "${duplicate.name}" já foi cadastrada.`);
+            setCampLoad(false);
+            return;
+        }
+
         let processDate = '';
         let processTime = '';
 
