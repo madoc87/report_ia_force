@@ -8,6 +8,7 @@ import { open } from 'sqlite';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import cron from 'node-cron';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -67,7 +68,12 @@ if (corsOrigins.length === 0 && !isTestEnv) {
   console.warn('[Segurança] CORS_ORIGIN não definido: o backend aceitará requisições de qualquer origem.');
 }
 app.use(cors(corsOrigins.length > 0 ? { origin: corsOrigins } : undefined));
-app.use(express.json());
+// A rota da integração com o Flow Monitor lê o corpo só depois de validar a chave, e com limite maior (lotes de até 500 disparos)
+const FLOW_MONITOR_DISPAROS_PATH = '/api/integrations/flow-monitor/disparos';
+const defaultJsonParser = express.json();
+app.use((req, res, next) => (
+  req.method === 'POST' && req.path === FLOW_MONITOR_DISPAROS_PATH ? next() : defaultJsonParser(req, res, next)
+));
 
 const HABLLA_API_URL = 'https://api.hablla.com';
 const { WORKSPACE_ID_HABLLA, API_TOKEN_HABLLA, JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
@@ -386,6 +392,44 @@ const initializeDatabase = async (dbPath) => {
     await db.exec(`ALTER TABLE campaigns ADD COLUMN template_enviado TEXT`);
     await db.exec(`UPDATE campaigns SET template_enviado = 'Lembrete de Troca de Refil!  Olá *{{1}}*, o seu refil já completou *9 meses* de uso.   Refil vencido pode comprometer a *pureza da água* e a *eficiência* do seu purificador.  Não esqueça de agendar a próxima troca!  * Quero agendar  * Não quero contato' WHERE template_enviado IS NULL`);
   } catch (err) { }
+
+  // Dados do disparo na Hablla, preenchidos pela integração com o Flow Monitor (ainda não usados nos relatórios)
+  for (const column of ['quantity INTEGER', 'dispatched_at TEXT', 'user_name TEXT', 'user_email TEXT']) {
+    try {
+      await db.exec(`ALTER TABLE campaigns ADD COLUMN ${column}`);
+    } catch (err) { }
+  }
+
+  // O nome da campanha é único (sem diferenciar maiúsculas/minúsculas nem espaços nas pontas).
+  // Se o banco já tiver nomes repetidos, o índice não é criado e a validação fica só nas rotas.
+  try {
+    await db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_campaigns_name_unique ON campaigns(TRIM(name) COLLATE NOCASE)');
+  } catch (err) {
+    console.warn('[Banco] Índice único do nome da campanha não criado (há nomes repetidos?):', err.message);
+  }
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS hablla_disparos (
+      hablla_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      campaign_name TEXT,
+      stage INTEGER,
+      quantity INTEGER,
+      status TEXT,
+      processed_done INTEGER,
+      processed_failed INTEGER,
+      created_at TEXT NOT NULL,
+      date TEXT,
+      time TEXT,
+      reference_month TEXT,
+      user_name TEXT,
+      user_email TEXT,
+      campaign_id INTEGER,
+      received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_hablla_disparos_campaign ON hablla_disparos(campaign_name)');
 
   await db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
@@ -1457,11 +1501,23 @@ app.get('/api/campaigns', authenticateToken, async (req, res) => {
   }
 });
 
+// O nome da campanha não pode se repetir (comparação sem diferenciar maiúsculas/minúsculas nem espaços nas pontas)
+const findCampaignByName = (name, exceptId = null) => db.get(
+  'SELECT * FROM campaigns WHERE TRIM(name) = TRIM(?) COLLATE NOCASE AND (? IS NULL OR id <> ?)',
+  [name, exceptId, exceptId]
+);
+
+const isUniqueViolation = (error) => /UNIQUE constraint failed/i.test(error?.message || '');
+
+const sendDuplicateCampaign = (res, name) =>
+  sendError(res, 409, 'CAMPAIGN_ALREADY_EXISTS', `A campanha "${name}" já foi cadastrada.`);
+
 app.post('/api/campaigns', authenticateToken, authorizeAdmin, async (req, res) => {
   let { name, date, time, reference_month, number, template_enviado } = req.body;
-  if (!name || !name.trim() || !reference_month) {
+  if (typeof name !== 'string' || !name.trim() || !reference_month) {
     return res.status(400).json({ message: 'O nome e o mês de referência são obrigatórios.' });
   }
+  name = name.trim();
 
   if (time && time.trim()) {
     const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
@@ -1471,6 +1527,10 @@ app.post('/api/campaigns', authenticateToken, authorizeAdmin, async (req, res) =
   }
 
   try {
+    if (await findCampaignByName(name)) {
+      return sendDuplicateCampaign(res, name);
+    }
+
     if (!number) {
       const result = await db.get('SELECT COUNT(*) as count FROM campaigns WHERE reference_month = ?', [reference_month]);
       number = result.count + 1;
@@ -1483,15 +1543,17 @@ app.post('/api/campaigns', authenticateToken, authorizeAdmin, async (req, res) =
 
     res.status(201).json({ message: 'Campanha criada com sucesso', id: lastID });
   } catch (error) {
+    if (isUniqueViolation(error)) return sendDuplicateCampaign(res, name);
     res.status(500).json({ message: 'Erro ao criar campanha', error: error.message });
   }
 });
 
 app.put('/api/campaigns/:id', authenticateToken, authorizeAdmin, async (req, res) => {
-  const { name, date, time, reference_month, number, template_enviado } = req.body;
-  if (!name || !name.trim() || !reference_month || !number) {
+  let { name, date, time, reference_month, number, template_enviado } = req.body;
+  if (typeof name !== 'string' || !name.trim() || !reference_month || !number) {
     return res.status(400).json({ message: 'Todos os campos obrigatórios devem ser preenchidos.' });
   }
+  name = name.trim();
 
   if (time && time.trim()) {
     const timeRegex = /^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/;
@@ -1501,12 +1563,17 @@ app.put('/api/campaigns/:id', authenticateToken, authorizeAdmin, async (req, res
   }
 
   try {
+    if (await findCampaignByName(name, Number(req.params.id))) {
+      return sendDuplicateCampaign(res, name);
+    }
+
     await db.run(
       'UPDATE campaigns SET name = ?, date = ?, time = ?, reference_month = ?, number = ?, template_enviado = ? WHERE id = ?',
       [name, date, time, reference_month, number, template_enviado, req.params.id]
     );
     res.status(200).json({ message: 'Campanha atualizada com sucesso.' });
   } catch (error) {
+    if (isUniqueViolation(error)) return sendDuplicateCampaign(res, name);
     res.status(500).json({ message: 'Erro ao atualizar campanha', error: error.message });
   }
 });
@@ -1906,6 +1973,280 @@ app.post('/api/integrations/webhook/report', authenticateToken, authorizeAdmin, 
   } catch (error) {
     console.error('[Webhook] Falha ao enviar resumo:', error.message);
     sendError(res, 502, 'WEBHOOK_UNREACHABLE', 'Não foi possível contatar o webhook configurado.');
+  }
+});
+
+
+// --- Integração com o Flow Monitor: disparos de IA da Hablla ---
+// O Flow Monitor lê os disparos (execução de fluxo em lote) na Hablla e envia os das campanhas de IA para cá.
+// Cada disparo é gravado em hablla_disparos (sem duplicar, pelo hablla_id) e a campanha é cadastrada
+// automaticamente se ainda não existir. Campanhas já cadastradas nunca têm nome, mês ou número alterados:
+// só recebem data/hora (se estiverem sem data) e os dados do disparo (quantidade, data ISO e usuário).
+const FLOW_MONITOR_MAX_ITEMS = 500;
+const MONTH_NAMES = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+const DISPARO_DATE_REGEX = /^(\d{2})\/(\d{2})\/(\d{4})$/;
+const DISPARO_TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// Chave lida a cada requisição (permite definir nos testes); sem ela a integração fica desativada
+const authenticateFlowMonitor = (req, res, next) => {
+  const expectedKey = process.env.FLOW_MONITOR_API_KEY;
+  if (!expectedKey) {
+    return sendError(res, 503, 'INTEGRATION_DISABLED', 'A integração com o Flow Monitor está desativada (FLOW_MONITOR_API_KEY não definida).');
+  }
+  const match = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  const provided = Buffer.from(match ? match[1].trim() : '');
+  const expected = Buffer.from(expectedKey);
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+    return sendError(res, 401, 'INVALID_API_KEY', 'Chave de integração ausente ou inválida.');
+  }
+  next();
+};
+
+const flowMonitorJsonParser = express.json({ limit: '2mb' });
+const parseFlowMonitorBody = (req, res, next) => flowMonitorJsonParser(req, res, (err) => {
+  if (!err) return next();
+  if (err.status === 413) return sendError(res, 413, 'PAYLOAD_TOO_LARGE', 'O corpo da requisição é grande demais.');
+  return sendError(res, 400, 'INVALID_PAYLOAD', 'O corpo da requisição não é um JSON válido.');
+});
+
+const limitText = (value, max) => {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return text ? text.slice(0, max) : null;
+};
+
+const toInteger = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.trunc(number) : null;
+};
+
+// Remove o prefixo "IA_" e o sufixo "_F<n>" do nome do disparo: "IA_HB X.04_F1" → { name: "HB X.04", stage: 1 }
+const stripDisparoTags = (rawName) => {
+  let name = String(rawName || '').trim();
+  let stage = null;
+  const suffix = name.match(/_F(\d+)$/i);
+  if (suffix) {
+    stage = Number(suffix[1]);
+    name = name.slice(0, -suffix[0].length);
+  }
+  if (/^IA_/i.test(name)) name = name.slice(3);
+  return { name: name.trim(), stage };
+};
+
+const stripAccents = (text) => text.normalize('NFD').replace(/[̀-ͯ]/g, '');
+const normalizeMonthName = (value) => {
+  if (typeof value !== 'string') return null;
+  const wanted = stripAccents(value.trim().toLowerCase());
+  return MONTH_NAMES.find(m => stripAccents(m.toLowerCase()) === wanted) || null;
+};
+
+const isValidDisparoDate = (value) => {
+  const match = typeof value === 'string' && value.match(DISPARO_DATE_REGEX);
+  if (!match) return false;
+  const [, day, month, year] = match.map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
+
+// Data (DD/MM/AAAA) e hora (HH:MM) no fuso de São Paulo, como a tela de Configurações grava
+const SAO_PAULO_FORMAT = new Intl.DateTimeFormat('pt-BR', {
+  timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+const toSaoPauloDateTime = (date) => {
+  const parts = Object.fromEntries(SAO_PAULO_FORMAT.formatToParts(date).map(p => [p.type, p.value]));
+  return { date: `${parts.day}/${parts.month}/${parts.year}`, time: `${parts.hour}:${parts.minute}` };
+};
+
+// Valida e normaliza um item do lote. Devolve { item } ou { error }.
+const normalizeDisparo = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'item inválido' };
+  const habllaId = limitText(raw.hablla_id, 100);
+  if (!habllaId) return { error: 'hablla_id obrigatório' };
+  const name = limitText(raw.name, 300);
+  if (!name) return { error: 'name obrigatório' };
+  const createdAt = new Date(raw.created_at);
+  if (!raw.created_at || isNaN(createdAt.getTime())) return { error: 'created_at inválido' };
+
+  // O nome da campanha vem pronto em campaign_name; se faltar (ou vier com IA_/_F<n>), é extraído do nome do disparo
+  const fromName = stripDisparoTags(name);
+  const campaignName = limitText(
+    typeof raw.campaign_name === 'string' && raw.campaign_name.trim() ? stripDisparoTags(raw.campaign_name).name : fromName.name,
+    300
+  );
+
+  const local = toSaoPauloDateTime(createdAt);
+  const date = isValidDisparoDate(raw.date) ? raw.date : local.date;
+  const time = typeof raw.time === 'string' && DISPARO_TIME_REGEX.test(raw.time) ? raw.time : local.time;
+  const referenceMonth = normalizeMonthName(raw.reference_month) || MONTH_NAMES[Number(date.slice(3, 5)) - 1];
+
+  return {
+    item: {
+      hablla_id: habllaId,
+      name,
+      campaign_name: campaignName,
+      stage: toInteger(raw.stage) ?? fromName.stage,
+      quantity: toInteger(raw.quantity),
+      status: limitText(raw.status, 50),
+      processed_done: toInteger(raw.processed?.done),
+      processed_failed: toInteger(raw.processed?.failed),
+      created_at: createdAt.toISOString(),
+      date,
+      time,
+      reference_month: referenceMonth,
+      user_name: limitText(raw.user?.name, 200),
+      user_email: limitText(raw.user?.email, 200),
+    }
+  };
+};
+
+// Cadastra a campanha do disparo ou completa a existente. Devolve { campaignId, created }.
+const upsertCampaignFromDisparo = async (item) => {
+  if (!item.campaign_name) return { campaignId: null, created: false };
+
+  let campaign = await findCampaignByName(item.campaign_name);
+  if (!campaign) {
+    if (!item.reference_month) return { campaignId: null, created: false };
+    // Mesma regra de numeração do cadastro manual (POST /api/campaigns)
+    const { count } = await db.get('SELECT COUNT(*) as count FROM campaigns WHERE reference_month = ?', [item.reference_month]);
+    try {
+      const { lastID } = await db.run(
+        `INSERT INTO campaigns (name, date, time, reference_month, number, template_enviado, quantity, dispatched_at, user_name, user_email)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+        [item.campaign_name, item.date, item.time, item.reference_month, count + 1,
+          item.quantity, item.created_at, item.user_name, item.user_email]
+      );
+      return { campaignId: lastID, created: true };
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      campaign = await findCampaignByName(item.campaign_name);
+      if (!campaign) throw error;
+    }
+  }
+
+  const sets = [];
+  const values = [];
+  // Campanha cadastrada como "não enviada": recebe a data e a hora do disparo
+  if (!campaign.date || !String(campaign.date).trim()) {
+    sets.push('date = ?', 'time = ?');
+    values.push(item.date, item.time);
+  }
+  // Dados do disparo: vêm do primeiro disparo da campanha (o mais antigo); o reenvio dele atualiza a quantidade
+  if (!campaign.dispatched_at || item.created_at <= campaign.dispatched_at) {
+    sets.push('quantity = COALESCE(?, quantity)', 'dispatched_at = ?', 'user_name = COALESCE(?, user_name)', 'user_email = COALESCE(?, user_email)');
+    values.push(item.quantity, item.created_at, item.user_name, item.user_email);
+  }
+  if (sets.length > 0) {
+    await db.run(`UPDATE campaigns SET ${sets.join(', ')} WHERE id = ?`, [...values, campaign.id]);
+  }
+  return { campaignId: campaign.id, created: false };
+};
+
+const upsertDisparo = (item, campaignId) => db.run(
+  `INSERT INTO hablla_disparos (
+     hablla_id, name, campaign_name, stage, quantity, status, processed_done, processed_failed,
+     created_at, date, time, reference_month, user_name, user_email, campaign_id
+   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(hablla_id) DO UPDATE SET
+     name = excluded.name,
+     campaign_name = excluded.campaign_name,
+     stage = excluded.stage,
+     quantity = excluded.quantity,
+     status = excluded.status,
+     processed_done = excluded.processed_done,
+     processed_failed = excluded.processed_failed,
+     created_at = excluded.created_at,
+     date = excluded.date,
+     time = excluded.time,
+     reference_month = excluded.reference_month,
+     user_name = excluded.user_name,
+     user_email = excluded.user_email,
+     campaign_id = COALESCE(excluded.campaign_id, hablla_disparos.campaign_id),
+     updated_at = CURRENT_TIMESTAMP`,
+  [item.hablla_id, item.name, item.campaign_name, item.stage, item.quantity, item.status, item.processed_done,
+    item.processed_failed, item.created_at, item.date, item.time, item.reference_month, item.user_name,
+    item.user_email, campaignId]
+);
+
+// Lotes são processados um de cada vez, para a numeração das campanhas não se cruzar entre requisições
+let flowMonitorQueue = Promise.resolve();
+
+const processDisparosBatch = async (rawItems) => {
+  const results = new Array(rawItems.length);
+  const valid = [];
+  rawItems.forEach((raw, index) => {
+    const { item, error } = normalizeDisparo(raw);
+    if (error) {
+      results[index] = { hablla_id: limitText(raw?.hablla_id, 100), ok: false, error };
+    } else {
+      valid.push({ item, index });
+    }
+  });
+
+  // Ordem crescente de created_at: a numeração das campanhas novas segue a ordem dos disparos
+  valid.sort((a, b) => a.item.created_at.localeCompare(b.item.created_at));
+
+  const createdCampaigns = [];
+  for (const { item, index } of valid) {
+    try {
+      const { campaignId, created } = await upsertCampaignFromDisparo(item);
+      if (created) createdCampaigns.push(item.campaign_name);
+      await upsertDisparo(item, campaignId);
+      results[index] = { hablla_id: item.hablla_id, ok: true, campaign_id: campaignId, campaign_created: created };
+    } catch (error) {
+      console.error(`[Flow Monitor] Falha ao gravar o disparo ${item.hablla_id}:`, error.message);
+      results[index] = { hablla_id: item.hablla_id, ok: false, error: 'Falha ao gravar o disparo' };
+    }
+  }
+
+  if (createdCampaigns.length > 0) {
+    await pushLog(
+      'Campanhas recebidas do Flow Monitor',
+      `${createdCampaigns.length} campanha(s) cadastrada(s) automaticamente a partir dos disparos da Hablla: ${createdCampaigns.join(', ')}`,
+      'info',
+      { campaigns: createdCampaigns }
+    );
+  }
+
+  const accepted = results.filter(r => r.ok).length;
+  return {
+    received: rawItems.length,
+    accepted,
+    rejected: rawItems.length - accepted,
+    campaigns_created: createdCampaigns.length,
+    results,
+  };
+};
+
+app.post(FLOW_MONITOR_DISPAROS_PATH, authenticateFlowMonitor, parseFlowMonitorBody, async (req, res) => {
+  const items = req.body?.items;
+  if (!Array.isArray(items) || items.length === 0) {
+    return sendError(res, 400, 'INVALID_PAYLOAD', 'O corpo deve ter a lista "items" com ao menos um disparo.');
+  }
+  if (items.length > FLOW_MONITOR_MAX_ITEMS) {
+    return sendError(res, 413, 'TOO_MANY_ITEMS', `Envie no máximo ${FLOW_MONITOR_MAX_ITEMS} disparos por requisição.`);
+  }
+
+  const run = flowMonitorQueue.then(() => processDisparosBatch(items));
+  flowMonitorQueue = run.catch(() => {});
+  try {
+    const summary = await run;
+    console.log(`[Flow Monitor] Lote recebido: ${summary.received} disparos, ${summary.accepted} aceitos, ${summary.rejected} recusados, ${summary.campaigns_created} campanha(s) criada(s).`);
+    res.status(200).json(summary);
+  } catch (error) {
+    console.error('[Flow Monitor] Falha ao processar o lote:', error);
+    sendError(res, 500, 'INTEGRATION_ERROR', 'Erro interno ao processar os disparos.');
+  }
+});
+
+app.get(FLOW_MONITOR_DISPAROS_PATH, authenticateToken, authorizeAdmin, async (req, res) => {
+  const requested = parseInt(req.query.limit, 10);
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 500) : 100;
+  try {
+    const disparos = await db.all('SELECT * FROM hablla_disparos ORDER BY created_at DESC LIMIT ?', [limit]);
+    res.status(200).json(disparos);
+  } catch (error) {
+    sendError(res, 500, 'INTEGRATION_ERROR', 'Erro ao buscar os disparos recebidos.');
   }
 });
 
