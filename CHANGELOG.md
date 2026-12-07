@@ -916,3 +916,19 @@ Para subida deste Monorepo em plataformas conteinerizadas geridas (ex: EasyPanel
   - "Selecionar Todas" age só sobre as opções exibidas pela busca, mostra quantas são e mantém as seleções anteriores. Clicar de novo desmarca só as exibidas. Sem busca, continua marcando ou desmarcando todas.
 - **Paginação em Configurações:** ao excluir a única campanha da última página, a lista volta para a última página existente, em vez de ficar em "Página 3 de 2" com a tabela vazia. A mensagem de lista vazia passou a ocupar as 6 colunas.
 - **Testes:** a API simulada da Hablla passou a reproduzir o comportamento real (v3 ignora datas, v1 ignora campanha, limite na página 201), com casos para a divisão por status, leitura nos dois sentidos, status acima do limite, status desconhecido, período aplicado pela aplicação e divisão por período na v1; novo `frontend/src/__tests__/components/multi-select-campaign.test.tsx`.
+
+## 50. Recebimento dos Disparos de IA Enviados pelo Flow Monitor (03/12/2026) — API v1.2.0
+
+- **Nome de campanha único:** o cadastro e a edição em Configurações > Gerenciamento de Campanhas recusam um nome que já existe (comparação sem diferenciar maiúsculas/minúsculas nem espaços nas pontas), com a mensagem "A campanha "…" já foi cadastrada." (erro `CAMPAIGN_ALREADY_EXISTS`, HTTP 409). A tela avisa antes de enviar, o backend valida de novo e um índice único no banco (`idx_campaigns_name_unique`) impede repetições mesmo em envios simultâneos. Se um banco antigo já tiver nomes repetidos, o índice não é criado (aviso no log) e a validação continua nas rotas.
+- **Integração com o Flow Monitor:** nova rota `POST /api/integrations/flow-monitor/disparos`, autenticada pela chave `FLOW_MONITOR_API_KEY` (cabeçalho `Authorization: Bearer`, comparação em tempo constante; sem a variável responde 503).
+  - Cada disparo é gravado na nova tabela `hablla_disparos`, sem duplicar: o reenvio do mesmo `hablla_id` atualiza o registro.
+  - O nome da campanha vem em `campaign_name`; se faltar ou vier com o prefixo `IA_` / sufixo `_F<n>`, eles são removidos (`IA_HB BF ANIV 9MESES DEZ 2026.04_F1` → `HB BF ANIV 9MESES DEZ 2026.04`).
+  - Campanha inexistente é cadastrada com data, hora e mês do disparo e o número pela mesma regra do cadastro manual. Os disparos do lote são processados em ordem de `created_at`, então a numeração segue a ordem real dos envios.
+  - Campanha existente não tem nome, mês nem número alterados: recebe data e hora só se estiver sem data ("campanha não enviada"), e as etapas seguintes (`_F2`, `_F3`…) se ligam a ela.
+  - Novas colunas em `campaigns`, preenchidas com os dados do primeiro disparo da campanha: `quantity` (envios), `dispatched_at` (data ISO), `user_name` e `user_email` (quem enviou na Hablla). Ainda não são usadas nos relatórios.
+  - Itens inválidos (sem `hablla_id`, sem `name` ou com `created_at` inválido) voltam com `ok: false` e o motivo, sem derrubar o lote. Até 500 itens por requisição.
+  - Uma notificação "Campanhas recebidas do Flow Monitor" lista as campanhas cadastradas automaticamente.
+  - Administradores consultam os disparos recebidos em `GET /api/integrations/flow-monitor/disparos`.
+- **Sem mudança nos relatórios:** o cálculo dos resumos, o Dashboard e o agendamento continuam iguais; as campanhas criadas pela integração entram no agendamento como as demais.
+- **Testes:** novo `backend/__tests__/integration/flow-monitor-disparos.test.js` (chave, criação e atualização de campanhas, reenvio, etapas, numeração, itens inválidos, consulta e nome único).
+- **Versão:** backend 1.1.0 → 1.2.0 (frontend sem mudança de versão; recebeu só o aviso de nome repetido).

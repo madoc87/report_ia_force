@@ -25,7 +25,7 @@ A aplicação foi preparada arquiteturalmente para rodar de forma isolada tanto 
     - **O que é o `JWT_SECRET`?** É a chave que assina os tokens de login. É **obrigatória** e precisa ter no mínimo 32 caracteres aleatórios; sem ela (ou com uma chave fraca) o backend não inicia. Gere uma com `node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"`.
     - **`ADMIN_EMAIL` / `ADMIN_PASSWORD`:** usadas apenas para criar o primeiro administrador quando o banco não tem nenhum (senha com no mínimo 12 caracteres, troca obrigatória no primeiro acesso). Depois disso são ignoradas; para recuperar o acesso, defina temporariamente `ADMIN_RESET_PASSWORD=true`.
   - *Lembre-se de configurar a variável `DATABASE_PATH` apontando para o disco rígido:* E.g. `DATABASE_PATH=/app/data/database.sqlite`
-  - Recomendado: `CORS_ORIGIN` com a URL do frontend. Opcional: `WEBHOOK_REPORT_URL` para habilitar o envio do resumo por webhook.
+  - Recomendado: `CORS_ORIGIN` com a URL do frontend. Opcional: `WEBHOOK_REPORT_URL` para habilitar o envio do resumo por webhook e `FLOW_MONITOR_API_KEY` para receber os disparos de IA do Flow Monitor (veja "Integração com o Flow Monitor").
   - O fuso horário (`America/Sao_Paulo`) já vem configurado no `Dockerfile`; não é preciso definir `TZ` no EasyPanel.
 - **Versão:** frontend e backend têm versões independentes (campo `version` de `frontend/package.json` e `backend/package.json`). Atualize o número do container que mudou em cada release. As duas versões aparecem ao lado do título em Configurações (ex.: `v1.2.1 · API v1.1.0`), o que permite conferir se cada container recebeu o deploy esperado.
 - **Mounts / Volumes:**
@@ -46,6 +46,45 @@ A aplicação foi preparada arquiteturalmente para rodar de forma isolada tanto 
   - Atrele o domínio interativo base que o cliente ou equipe acessarão (ex: `relatorios.dominio.com.br`).
 
 ---
+
+## Integração com o Flow Monitor (disparos de IA)
+
+O Flow Monitor (outra aplicação interna, no mesmo servidor EasyPanel) lê na Hablla os disparos (execução de fluxo em lote) das campanhas de IA, cujo nome segue o padrão `IA_<campanha>_F<etapa>`, e os envia para o backend em `POST /api/integrations/flow-monitor/disparos`. Assim as campanhas deixam de ser cadastradas à mão em Configurações.
+
+- **O que a rota faz:** grava cada disparo na tabela `hablla_disparos` (sem duplicar: o reenvio do mesmo `hablla_id` atualiza o registro) e cadastra a campanha (nome sem `IA_` e sem `_F<n>`) se ela ainda não existir, com data, hora, mês de referência e número calculado pela mesma regra do cadastro manual. Campanha já cadastrada não tem nome, mês nem número alterados: recebe só data e hora (se estiver sem data) e os dados do primeiro disparo (quantidade, data ISO e usuário que enviou). O nome da campanha é único; nada é duplicado.
+- **Autenticação:** cabeçalho `Authorization: Bearer <FLOW_MONITOR_API_KEY>`. Sem a variável, a integração fica desativada (503). Login de usuário não serve como chave.
+- **Gerar a chave:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Use o mesmo valor em `FLOW_MONITOR_API_KEY` (backend) e `REPORT_IA_FORCE_API_KEY` (Flow Monitor).
+- **Endereço:** no Flow Monitor, `REPORT_IA_FORCE_URL` deve ser o endereço **interno** do backend no EasyPanel (ex.: `http://<projeto>_<servico-backend>:3005`), sem passar pelo domínio público.
+- **Consulta:** administradores podem listar os disparos recebidos em `GET /api/integrations/flow-monitor/disparos?limit=100` (máximo 500).
+- **Primeira sincronização:** envia todo o histórico de disparos de IA; as campanhas que faltam são cadastradas de uma vez e as existentes recebem os dados que estavam vazios. Uma notificação "Campanhas recebidas do Flow Monitor" lista as campanhas criadas.
+
+Exemplo de corpo (até 500 itens por requisição):
+
+```json
+{
+  "source": "flow-monitor",
+  "sent_at": "2026-12-03T16:00:00.000Z",
+  "items": [
+    {
+      "hablla_id": "6b09a0584cb16dd304d2ec71",
+      "name": "IA_HB BF ANIV 9MESES DEZ 2026.04_F1",
+      "campaign_name": "HB BF ANIV 9MESES DEZ 2026.04",
+      "stage": 1,
+      "name_pattern_ok": true,
+      "quantity": 706,
+      "created_at": "2026-11-27T15:23:04.641Z",
+      "date": "27/11/2026",
+      "time": "12:23",
+      "reference_month": "Novembro",
+      "status": "done",
+      "processed": { "done": 706, "failed": 0 },
+      "user": { "name": "Nome do Usuário", "email": "usuario@dominio.com.br" }
+    }
+  ]
+}
+```
+
+A resposta é sempre `200` quando o lote é válido, com `received`, `accepted`, `rejected`, `campaigns_created` e `results` (um item por disparo, com `ok: false` e o motivo quando recusado). Erros HTTP ficam para problemas do lote inteiro: `400` (sem `items`), `401` (chave inválida), `413` (mais de 500 itens) e `503` (integração desativada).
 
 ## 💡 Documentação Primária e Ideia Inicial
 
