@@ -55,6 +55,9 @@ O Flow Monitor (outra aplicação interna, no mesmo servidor EasyPanel) lê na H
 - **Autenticação:** cabeçalho `Authorization: Bearer <FLOW_MONITOR_API_KEY>`. Sem a variável, a integração fica desativada (503). Login de usuário não serve como chave.
 - **Gerar a chave:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Use o mesmo valor em `FLOW_MONITOR_API_KEY` (backend) e `REPORT_IA_FORCE_API_KEY` (Flow Monitor).
 - **Endereço:** no Flow Monitor, `REPORT_IA_FORCE_URL` deve ser o endereço **interno** do backend no EasyPanel (ex.: `http://<projeto>_<servico-backend>:3005`), sem passar pelo domínio público.
+- **Verificar se o backend está no ar:** `GET /api/health` (ou `GET /`) responde `{"status":"ok","database":"ok"}` sem login e sem expor nenhum dado interno.
+- **Testar o endereço e a chave:** `GET /api/integrations/flow-monitor/status` com o cabeçalho da chave responde `200` (chave certa), `401` (chave errada) ou `503` (integração desativada). Nada é gravado.
+- **Diagnóstico:** chamadas a rotas que não existem respondem `404` em JSON e aparecem no log como `[HTTP 404] <método> <caminho>`; tentativas recusadas na integração aparecem como `[Flow Monitor] ... recusado`.
 - **Consulta:** administradores podem listar os disparos recebidos em `GET /api/integrations/flow-monitor/disparos?limit=100` (máximo 500).
 - **Primeira sincronização:** envia todo o histórico de disparos de IA; as campanhas que faltam são cadastradas de uma vez e as existentes recebem os dados que estavam vazios. Uma notificação "Campanhas recebidas do Flow Monitor" lista as campanhas criadas.
 

@@ -932,3 +932,14 @@ Para subida deste Monorepo em plataformas conteinerizadas geridas (ex: EasyPanel
 - **Sem mudança nos relatórios:** o cálculo dos resumos, o Dashboard e o agendamento continuam iguais; as campanhas criadas pela integração entram no agendamento como as demais.
 - **Testes:** novo `backend/__tests__/integration/flow-monitor-disparos.test.js` (chave, criação e atualização de campanhas, reenvio, etapas, numeração, itens inválidos, consulta e nome único).
 - **Versão:** backend 1.1.0 → 1.2.0 (frontend sem mudança de versão; recebeu só o aviso de nome repetido).
+
+## 51. Verificação de Saúde, Diagnóstico da Integração e Novas Colunas na Lista de Campanhas (08/12/2026)
+
+- **Verificação de saúde:** `GET /api/health` (e `GET /`, que antes respondia 404) informa só se o servidor e o banco estão no ar (`{"status":"ok","database":"ok","timestamp":...}`), sem login e sem versão, configuração ou dados internos.
+- **Teste de conexão do Flow Monitor:** `GET /api/integrations/flow-monitor/status`, autenticado pela mesma chave, confirma endereço e chave sem gravar nada.
+- **Diagnóstico no log:** rotas inexistentes respondem `404` em JSON (`NOT_FOUND`) e são registradas como `[HTTP 404] <método> <caminho>`, para identificar endereços chamados por engano. Chamadas recusadas na integração (chave ausente/inválida ou variável não definida) também são registradas, sem a chave.
+- **Lista de campanhas (Configurações):**
+  - A tabela exibe as 8 campanhas da página sem barra de rolagem própria; a paginação continua igual.
+  - Novas colunas "Envios" (`quantity`) e "Enviado por" (`user_name`); passar o mouse sobre o nome mostra o e-mail de quem fez o disparo. Campanhas sem esses dados mostram "—".
+  - `GET /api/campaigns` passou a devolver `quantity`, `user_name` e `user_email`.
+- **Testes:** casos para a verificação de saúde, o teste de conexão, o 404 em JSON e os novos campos de `GET /api/campaigns`.
