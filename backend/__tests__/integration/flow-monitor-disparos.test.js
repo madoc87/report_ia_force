@@ -252,3 +252,35 @@ describe('Nome de campanha único', () => {
       .rejects.toThrow(/UNIQUE/);
   });
 });
+
+describe('Verificação de saúde e teste de conexão', () => {
+  test('GET / e GET /api/health respondem sem login e sem dados internos', async () => {
+    for (const path of ['/', '/api/health']) {
+      const res = await request(app).get(path);
+      expect(res.status).toBe(200);
+      expect(Object.keys(res.body).sort()).toEqual(['database', 'status', 'timestamp']);
+      expect(res.body).toMatchObject({ status: 'ok', database: 'ok' });
+    }
+  });
+
+  test('GET /api/integrations/flow-monitor/status confirma a chave', async () => {
+    const ok = await request(app).get('/api/integrations/flow-monitor/status').set('Authorization', `Bearer ${KEY}`);
+    expect(ok.status).toBe(200);
+    expect(ok.body.status).toBe('ok');
+
+    const wrong = await request(app).get('/api/integrations/flow-monitor/status').set('Authorization', 'Bearer errada');
+    expect(wrong.status).toBe(401);
+  });
+
+  test('rota inexistente responde 404 em JSON', async () => {
+    const res = await request(app).post('/api/rota-que-nao-existe');
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe('NOT_FOUND');
+  });
+
+  test('GET /api/campaigns devolve quantidade e usuário do disparo', async () => {
+    const res = await request(app).get('/api/campaigns').set('Authorization', `Bearer ${generateToken('admin')}`);
+    const campaign = res.body.find(c => c.name === 'HB BF ANIV 9MESES DEZ 2026.04');
+    expect(campaign).toMatchObject({ quantity: 710, user_name: 'Usuária Teste', user_email: 'usuaria@teste.com' });
+  });
+});

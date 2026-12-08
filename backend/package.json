@@ -1,6 +1,6 @@
 {
   "name": "backend",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Este diretório contém o código-fonte do servidor backend.",
   "main": "index.js",
   "type": "module",

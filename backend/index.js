@@ -1475,6 +1475,19 @@ app.post('/api/campaign-summary/refresh', authenticateToken, authorizeRoles('adm
   }
 });
 
+// --- Verificação de saúde (pública) ---
+// Responde só se o servidor e o banco estão no ar: sem versão, configuração ou qualquer dado interno.
+const healthCheck = async (req, res) => {
+  try {
+    await db.get('SELECT 1');
+    res.status(200).json({ status: 'ok', database: 'ok', timestamp: new Date().toISOString() });
+  } catch (error) {
+    res.status(503).json({ status: 'error', database: 'unavailable', timestamp: new Date().toISOString() });
+  }
+};
+app.get('/', healthCheck);
+app.get('/api/health', healthCheck);
+
 // --- Campaigns Administration Endpoints ---
 
 app.get('/api/campaigns', authenticateToken, async (req, res) => {
@@ -1491,6 +1504,9 @@ app.get('/api/campaigns', authenticateToken, async (req, res) => {
         time_only: c.time,
         reference_month: c.reference_month,
         number: c.number,
+        quantity: c.quantity ?? null,
+        user_name: c.user_name || null,
+        user_email: c.user_email || null,
         template_enviado: c.template_enviado || 'Lembrete de Troca de Refil!  Olá *{{1}}*, o seu refil já completou *9 meses* de uso.   Refil vencido pode comprometer a *pureza da água* e a *eficiência* do seu purificador.  Não esqueça de agendar a próxima troca!  * Quero agendar  * Não quero contato',
         month: `D${numStr}-${c.reference_month.substring(0, 3)}` // ex: D01-Jan
       };
@@ -1991,12 +2007,14 @@ const DISPARO_TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const authenticateFlowMonitor = (req, res, next) => {
   const expectedKey = process.env.FLOW_MONITOR_API_KEY;
   if (!expectedKey) {
+    console.warn(`[Flow Monitor] ${req.method} ${req.originalUrl} recusado: FLOW_MONITOR_API_KEY não definida.`);
     return sendError(res, 503, 'INTEGRATION_DISABLED', 'A integração com o Flow Monitor está desativada (FLOW_MONITOR_API_KEY não definida).');
   }
   const match = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
   const provided = Buffer.from(match ? match[1].trim() : '');
   const expected = Buffer.from(expectedKey);
   if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+    console.warn(`[Flow Monitor] ${req.method} ${req.originalUrl} recusado: chave ${match ? 'inválida' : 'ausente'} (IP ${req.ip}).`);
     return sendError(res, 401, 'INVALID_API_KEY', 'Chave de integração ausente ou inválida.');
   }
   next();
@@ -2237,6 +2255,12 @@ app.post(FLOW_MONITOR_DISPAROS_PATH, authenticateFlowMonitor, parseFlowMonitorBo
     console.error('[Flow Monitor] Falha ao processar o lote:', error);
     sendError(res, 500, 'INTEGRATION_ERROR', 'Erro interno ao processar os disparos.');
   }
+});
+
+// Teste de conexão do Flow Monitor: confirma que o endereço e a chave estão corretos, sem gravar nada
+app.get('/api/integrations/flow-monitor/status', authenticateFlowMonitor, (req, res) => {
+  console.log('[Flow Monitor] Teste de conexão recebido: chave válida.');
+  res.status(200).json({ status: 'ok', integration: 'flow-monitor', accepts: `POST ${FLOW_MONITOR_DISPAROS_PATH}` });
 });
 
 app.get(FLOW_MONITOR_DISPAROS_PATH, authenticateToken, authorizeAdmin, async (req, res) => {
@@ -2482,6 +2506,13 @@ app.put('/api/users/theme', authenticate({ allowPendingPasswordChange: true }), 
     console.error('Erro ao atualizar tema:', error);
     res.status(500).json({ message: 'Erro no servidor.', error: error.message });
   }
+});
+
+// --- Rota inexistente ---
+// Registrada por último: responde 404 em JSON e registra no log o método e o caminho chamados
+app.use((req, res) => {
+  console.warn(`[HTTP 404] ${req.method} ${req.originalUrl}`);
+  sendError(res, 404, 'NOT_FOUND', `Rota não encontrada: ${req.method} ${req.path}`);
 });
 
 // --- Exportações para testes ---
