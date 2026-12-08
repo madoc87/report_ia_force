@@ -729,7 +729,8 @@ export function Settings({ token, onMenuClick, notifications, setNotifications, 
                     </div>
 
                     <div className="rounded-xl border border-zinc-800 overflow-hidden">
-                        <div className="max-h-[500px] overflow-y-auto">
+                        <div className="overflow-x-auto">
+                            <TooltipProvider delayDuration={200}>
                             <Table>
                                 <TableHeader className="bg-form-header sticky top-0 z-10 shadow-sm">
                                     <TableRow>
@@ -738,6 +739,8 @@ export function Settings({ token, onMenuClick, notifications, setNotifications, 
                                         <TableHead>Data de Disparo</TableHead>
                                         <TableHead>Mês Referência</TableHead>
                                         <TableHead>Código Mês</TableHead>
+                                        <TableHead className="text-right">Envios</TableHead>
+                                        <TableHead>Enviado por</TableHead>
                                         <TableHead className="text-right">Ações</TableHead>
                                     </TableRow>
                                 </TableHeader>
@@ -754,6 +757,19 @@ export function Settings({ token, onMenuClick, notifications, setNotifications, 
                                             </TableCell>
                                             <TableCell>{fullMonthNames[c.reference_month] || c.reference_month}</TableCell>
                                             <TableCell>{c.month}</TableCell>
+                                            <TableCell className="text-right tabular-nums">
+                                                {c.quantity != null ? c.quantity.toLocaleString('pt-BR') : <span className="text-muted-foreground">—</span>}
+                                            </TableCell>
+                                            <TableCell>
+                                                {c.user_name ? (
+                                                    <Tooltip>
+                                                        <TooltipTrigger asChild>
+                                                            <span className="cursor-help underline decoration-dotted underline-offset-4">{c.user_name}</span>
+                                                        </TooltipTrigger>
+                                                        <TooltipContent><p>{c.user_email || 'E-mail não informado'}</p></TooltipContent>
+                                                    </Tooltip>
+                                                ) : <span className="text-muted-foreground">—</span>}
+                                            </TableCell>
                                             <TableCell className="text-right">
                                                 <div className="flex justify-end gap-2">
                                                     <Button variant="outline" size="sm" onClick={() => {
@@ -780,11 +796,12 @@ export function Settings({ token, onMenuClick, notifications, setNotifications, 
                                     ))}
                                     {currentCamps.length === 0 && (
                                         <TableRow>
-                                            <TableCell colSpan={6} className="text-center py-6 text-muted-foreground">Nenhuma campanha cadastrada ainda.</TableCell>
+                                            <TableCell colSpan={8} className="text-center py-6 text-muted-foreground">Nenhuma campanha cadastrada ainda.</TableCell>
                                         </TableRow>
                                     )}
                                 </TableBody>
                             </Table>
+                            </TooltipProvider>
                         </div>
                         <div className="flex justify-between items-center px-4 py-3 border-t border-zinc-800 bg-muted/20">
                             <Button variant="outline" size="sm" onClick={() => setCampPage(p => Math.max(1, p - 1))} disabled={campPage === 1}>Anterior</Button>

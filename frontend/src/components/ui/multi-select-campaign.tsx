@@ -25,6 +25,10 @@ export type CampaignOption = {
   number?: number;
   month: string;
   template_enviado?: string;
+  // Dados do primeiro disparo na Hablla, recebidos do Flow Monitor
+  quantity?: number | null;
+  user_name?: string | null;
+  user_email?: string | null;
 };
 
 interface MultiSelectCampaignProps {
